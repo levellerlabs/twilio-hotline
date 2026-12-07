@@ -1,4 +1,4 @@
-"""ConversationRelay WebSocket hotline for Vercel Functions (echo backend).
+"""ConversationRelay WebSocket hotline for Vercel Functions.
 
 Protocol reference (verified 2026-12-06):
 https://www.twilio.com/docs/voice/conversationrelay/websocket-messages
@@ -7,8 +7,14 @@ Inbound: setup, prompt, dtmf, interrupt, info, error.
 Outbound: text, play, sendDigits, language, config, hints, end.
 
 Conversation Relay performs speech-to-text and text-to-speech itself; this
-server only exchanges JSON text frames. Backend is a deterministic echo agent
-so the transport can be tested without any paid service.
+server only exchanges JSON text frames. Backend is selected by the
+CR_BACKEND environment variable: "booking" runs the deterministic booking
+hotline (booking_hotline.py, Track 1 scenario); anything else runs the
+deterministic echo agent used for transport testing.
+
+Deployment notes: booking state persists to BOOKING_STORE (set it to
+/tmp/bookings.json on Vercel, the function filesystem is read-only
+elsewhere). vercel.json includeFiles must carry booking_hotline.py too.
 """
 import asyncio
 import json
@@ -18,7 +24,6 @@ import fastapi
 from twilio.request_validator import RequestValidator
 
 DEFAULT_GREETING = "Thanks for calling. How can I help you today?"
-
 app = fastapi.FastAPI()
 MAX_MESSAGE = 16_384
 IDLE_SECONDS = 30
@@ -27,13 +32,26 @@ MAX_SESSIONS = 12
 active_sessions = 0
 
 
+def booking_requested() -> bool:
+    return os.environ.get("CR_BACKEND", "").strip().lower() == "booking"
+
+
+def make_backend():
+    """Select the backend: booking hotline (CR_BACKEND=booking) or echo default."""
+    if booking_requested():
+        from booking_hotline import BookingBackend
+
+        return BookingBackend()
+    return EchoBackend()
+
+
 class EchoBackend:
     """Deterministic offline backend. Swap for an LLM-backed implementation later."""
 
-    def greeting(self) -> str:
+    def greeting(self, session=None) -> str:
         return DEFAULT_GREETING
 
-    def reply(self, utterance: str) -> str:
+    def reply(self, utterance: str, session=None) -> str:
         return f"You said: {utterance}"
 
 
@@ -55,14 +73,14 @@ class CallSession:
         parameters = msg.get("customParameters")
         if isinstance(parameters, dict):
             self.custom_parameters = parameters
-        await self.send_text(self.backend.greeting())
+        await self.send_text(self.backend.greeting(self))
 
     async def handle_prompt(self, msg):
         if not msg.get("last"):
             return
         utterance = msg.get("voicePrompt", "")
         if isinstance(utterance, str):
-            await self.send_text(self.backend.reply(utterance[:2000]))
+            await self.send_text(self.backend.reply(utterance[:2000], self))
 
     async def handle_message(self, raw):
         try:
@@ -83,7 +101,7 @@ class CallSession:
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "backend": "echo"}
+    return {"status": "ok", "backend": "booking" if booking_requested() else "echo"}
 
 
 @app.websocket("/api/ws")
@@ -103,7 +121,7 @@ async def websocket_endpoint(websocket: fastapi.WebSocket):
     active_sessions += 1
     try:
         await websocket.accept()
-        session = CallSession(websocket, EchoBackend())
+        session = CallSession(websocket, make_backend())
         async with asyncio.timeout(CALL_SECONDS):
             while True:
                 event = await asyncio.wait_for(websocket.receive(), IDLE_SECONDS)
