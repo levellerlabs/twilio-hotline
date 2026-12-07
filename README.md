@@ -39,3 +39,6 @@ function maximum duration, so clients should reconnect on close.
 ## License
 
 MIT
+
+
+Deployment note: production serves the booking hotline backend (CR_BACKEND=booking).
